@@ -232,7 +232,7 @@ def find_customer(customer_name="", customer_phone="", customer_email=""):
     if customer_name:
         search_list.append(
             (
-                "Company_Name",
+                CUSTOMER_NAME_FIELD,
                 customer_name,
                 "Customer Name"
             )
@@ -425,7 +425,7 @@ def create_customer(customer_name,customer_email,customer_phone):
             CUSTOMER_TYPE_FIELD: CUSTOMER_TYPE_VALUE,
             "Email": customer_email,
             "Phone": customer_phone,
-            "From_PDF":True
+            "From_PDF": True,
         },
         "skip_workflow": ["all"],
     }

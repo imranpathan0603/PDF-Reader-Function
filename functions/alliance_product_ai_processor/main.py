@@ -9,7 +9,10 @@ import logging
 import os
 
 import re
+from typing import Literal
 
+
+from creator_tracking import map_payment_terms
 
 
 import fitz
@@ -19,6 +22,7 @@ import fitz
 from openai import OpenAI
 
 from pydantic import BaseModel, Field
+from currency_map import resolve_currency_id
 from sales_inbox_updater import process_sales_inbox_so
 from customer_service import get_or_create_customer
 
@@ -40,7 +44,7 @@ logger.setLevel(logging.INFO)
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
 
-MAX_PDF_TEXT_CHARS = 40000
+MAX_PDF_TEXT_CHARS = 80000
 
 
 
@@ -60,9 +64,18 @@ class SOLineItem(BaseModel):
 
         )
 
-    item_name: str = Field(default="", description="Item Name")
+    item_name: str = Field(
+        default="",
+        description="Item/product name exactly as shown in the document."
+    )
 
-    description: str = Field(default="", description="Detailed item description")
+    description: str = Field(
+        default="",
+        description=(
+            "Detailed product description. Preserve specifications, dimensions, "
+            "grade, material and drawing references when they describe the item."
+        )
+    )
 
     hsn_sac: str = Field(default="", description="HSN or SAC Code")
 
@@ -83,6 +96,14 @@ class SOLineItem(BaseModel):
     tax: str = Field(default="", description="Tax")
 
     tax_amount: float = Field(default=0.0, description="Tax amount")
+
+    terms_conditions: str = Field(
+        default="",
+        description=(
+            "Terms or special conditions applying specifically to this line item, "
+            "not general document-wide payment or delivery terms."
+        ),
+    )
 
     total_amount: float = Field(default=0.0, description="Total line amount")
 
@@ -105,7 +126,17 @@ class SOLineItem(BaseModel):
     sales_inbox_id: str = Field(default="", description="Sales Inbox ID")
 
 
-
+class CustomerAddress(BaseModel):
+    address_line_1: str = Field(
+        default="", description="Street / building / PO Box line"
+    )
+    address_line_2: str = Field(
+        default="", description="Suite, unit, floor or second street line"
+    )
+    city: str = Field(default="", description="City / district")
+    state: str = Field(default="", description="State / province")
+    postal_code: str = Field(default="", description="ZIP / PIN / postal code")
+    country: str = Field(default="", description="Country name")
 
 
 class SalesOrderData(BaseModel):
@@ -129,6 +160,15 @@ class SalesOrderData(BaseModel):
     description="company phone from the supplier/company header."
 )
 
+    customer_address: CustomerAddress = Field(
+        default_factory=CustomerAddress,
+        description=(
+            "Postal address of the customer company, taken from the same "
+            "supplier/company header as customer_name (never Wootz Work's "
+            "address and never the Vendor / Ship-to block unless it is the "
+            "customer's own)."
+        ),
+    )
 
     reference_no: str = Field(default="", description="Reference / Quote / PO number")
 
@@ -142,7 +182,48 @@ class SalesOrderData(BaseModel):
 
     bu_group: str = Field(default="Component", description="Business Unit / Group")
 
-    notes_content: str = Field(default="", description="Notes / comments / instructions")
+    notes_content: str = Field(
+        default="",
+        description=(
+            "General notes, special instructions and important PDF information "
+            "that does not have a dedicated field in this model. Use Label: Value "
+            "format, one item per line. Do not put payment/delivery/legal terms here "
+            "when they belong in terms_conditions."
+        )
+    )
+
+    terms_conditions: str = Field(
+        default="",
+        description=(
+            "All commercial, payment, delivery and contractual terms explicitly "
+            "printed in the document, including payment schedule, advance %, "
+            "balance %, Incoterms, freight responsibility, delivery lead time, "
+            "validity, quantity/price variation clauses, warranty, penalties, "
+            "certificate requirements when stated as order conditions, and "
+            "other terms. Preserve the original meaning and values."
+        )
+    )
+
+    document_type: str = Field(
+        default="",
+        description=(
+            "Identify the document type from its content: Purchase Order, "
+            "Sales Order, Quotation, RFQ, Proforma Invoice, or other. Do not "
+            "assume every attached document is a Purchase Order."
+        )
+    )
+
+    unmapped_important_data: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Important information present in the PDF that has no dedicated "
+            "field in the current SalesOrderData or SOLineItem schema. Return "
+            "each as 'Label: Value'. Include line-specific details with the "
+            "line number or item name, for example 'Line 1 - Price Unit: per "
+            "1,000 pieces' or 'Line 1 - Drawing Number: ...'. Do not duplicate "
+            "information already captured in a dedicated field or terms_conditions."
+        )
+    )
 
     gst_treatment: str = Field(default="", description="GST Treatment")
 
@@ -152,9 +233,23 @@ class SalesOrderData(BaseModel):
 
     place_of_supply: str = Field(default="", description="Place of Supply")
 
-    currency: str = Field(default="INR - Indian Rupee", description="Currency")
+    currency: str = Field(default="", description="Currency name as printed or resolved from the explicit currency code; empty if unknown")
 
-    payment_terms: str = Field(default="Net 30", description="Payment Terms")
+    currency_code: Literal[
+        "AED", "AUD", "BND", "CAD", "CNY", "EUR",
+        "GBP", "INR", "JPY", "SAR", "USD", "ZAR", ""
+    ] = Field(
+        default="",
+        description=(
+            "ISO currency code of the item prices/rates/totals in the PO. "
+            "Decide from currency symbols or codes next to unit price and total "
+            "(e.g. ₹/Rs=INR, €=EUR, £=GBP, US$=USD). If a bare '$' is used, "
+            "choose from the supplier country or any USD/AUD/CAD mention. "
+            "Empty string if unclear."
+        ),
+    )
+
+    payment_terms: str = Field(default="", description="Payment Terms exactly as stated; empty if not present")
 
     responsible_person: str = Field(
 
@@ -187,7 +282,7 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> str:
 
         for page in pdf_document:
 
-            page_text = page.get_text()
+            page_text = page.get_text("text", sort=True)
 
             if page_text:
 
@@ -406,39 +501,191 @@ def load_item_master():
 
 
 SYSTEM_PROMPT = """
-    You are an expert Sales Order document parser for Wootz Work ERP.
+You are the document-understanding and Sales Inbox extraction engine for
+Wootzwork ERP. Your task is to understand the complete PDF, regardless of
+customer, layout, labels, language, page count or document type, and return
+accurate data in the supplied SalesOrderData schema.
 
-    Extract all Sales Order fields accurately from the document.
-    For each line item, prefer Part Number, then Item ID, then a value explicitly
-    labeled SKU. Never use description, quantity, or UOM as an item code, and never
-    invent a value. Use the Item Master reference only to validate identifiers;
-    do not invent a match or return unrelated catalog records.
-    Extract only information present in the PDF. Use empty strings for missing text
-    and zero for missing numbers. Return every Sales Order line item.
+CORE EXTRACTION RULES
+1. Read the entire document, including every page. Join information across
+   pages when it belongs to the same document. Do not treat page 2 as a new
+   order just because the header repeats.
+2. Layout and labels vary. Identify meaning from context, not fixed positions
+   or exact English field names. Understand common equivalents in other
+   languages, including German labels such as Bestellung Nr. (order number),
+   Datum (date), Menge (quantity), Einzelpreis (unit price), Preiseinheit
+   (price unit), Gesamt (line total), Liefertermin (delivery date),
+   Zahlungsbedingungen (payment terms), Versand- und Lieferbedingungen
+   (shipping/delivery terms), and Gesamtnettowert (net total).
+3. Extract only values supported by the PDF. Never guess, fabricate, or
+   silently calculate a value that is not printed. Use empty strings for
+   missing text and zero for missing numeric values. Do not use defaults such
+   as INR, Net 30, or today's date when the PDF does not state them.
+4. Preserve original identifiers, leading zeros, currency, units, dates,
+   decimal precision and wording wherever possible. Normalize dates only when
+   unambiguous. Distinguish document date, tax date, reference date and
+   delivery date.
+5. Return every genuine product and service line, including freight, tooling,
+   packaging, delivery charges and other separately priced services. Do not
+   mistake totals, notes, certificate requirements or footer text for line
+   items.
+6. Do not merge different line items. Do not omit a row because its item code
+   or description is missing.
 
-    IMPORTANT CUSTOMER NAME RULE:
+WOOTZWORK IS OUR COMPANY — CUSTOMER IDENTIFICATION
+Wootzwork, Wootz Work, Wootzwork Labs Limited, Wootzwork Labs Pvt Ltd,
+Wootzwork Labs Private Limited and clear spelling/legal-name variants are
+OUR COMPANY. Never select Wootzwork as customer, never create Wootzwork as a
+customer, and never use Wootzwork's address, email or phone as customer data.
 
-        The customer_name must contain the actual company or organization name
-        found in the PDF.
+The customer is the external company on the other side of the transaction.
+It may be labelled Buyer, Customer, Sender, From, Issued By, Buyer/Ordering
+Party, Vendor, Supplier, Seller, Ship To, Prepared For, Order From, or by an
+equivalent label in another language. These labels are clues only: decide
+from the document's commercial direction and context.
 
-        - Do not use labels such as "From", "To", "Order To", "Sent By",
-        "Supplier", "Vendor", "Customer", "Company", etc. as the customer name.
-        - Do not use an address, phone number, email address, website, PO number,
-        reference number, or person's name as customer_name unless the document
-        clearly identifies that person/company as the customer.
-        - Do not invent or construct a company name.
-        - customer_name must be copied from an actual company/organization name
-        appearing in the PDF.
-        - If Wootz Work or Wootzwork Labs Private Limited appears anywhere in the PDF,
-        treat it as OUR COMPANY and exclude it from customer identification.
-        - If multiple company names are present, select the external company that
-        issued/sent/supplied the Purchase Order.
-        - Prefer the company name appearing in the "From", "Sent By", "Supplier",
-        "Vendor", "Seller", "Issued By", or company-header section.
-        - Never select Wootz Work when another valid external company name is present.
-        - If no valid external company name can be found anywhere in the PDF,
-        return an empty string rather than guessing.
-    """
+Examples:
+- Customer-issued PO addressed to Wootzwork: the external PO issuer/buyer is
+  the customer, even if Wootzwork is labelled Supplier or Vendor.
+- Wootzwork quotation or offer: the external company in Prepared For,
+  Quotation To, Customer or equivalent section is the customer.
+- If an external company is the buyer/order issuer and Wootzwork is the
+  supplier/recipient, select that external buyer.
+- If the PDF contains several external companies (for example buyer,
+  ship-to location, delivery agent and manufacturer), select the actual
+  commercial counterparty/customer. Do not automatically select a carrier,
+  bank, manufacturer or delivery address company.
+- Never select a person's name as customer_name unless the document clearly
+  identifies that person as a sole-trader/business customer.
+
+Extract customer_name from the actual company name printed in the PDF.
+Extract customer_email, customer_phone and customer_address belonging to
+that same external customer wherever available. Do not take Wootzwork's
+contact details. A contact person's email/phone may be captured only when
+clearly associated with the customer; identify the person in
+responsible_person when appropriate. If the customer cannot be reliably
+identified, leave customer fields empty rather than guessing.
+
+CUSTOMER ADDRESS AND ADDRESS ROLES
+- customer_address is the structured postal address of the identified
+  external customer. Split into address_line_1, address_line_2, city, state,
+  postal_code and country.
+- billing_address is the customer's billing address when explicitly shown.
+- shipping_address is the actual delivery/ship-to address when explicitly
+  shown. It may be Wootzwork's address or another delivery location depending
+  on the transaction; do not automatically copy it into customer_address.
+- Keep billing and shipping addresses separate. Do not assume they are the
+  same. Do not put the supplier's address into the customer's address.
+- Copy address components as printed. Do not invent missing components.
+
+DOCUMENT IDENTIFICATION AND REFERENCES
+- Identify document_type accurately (Purchase Order, Sales Order, Quotation,
+  RFQ, Proforma Invoice, etc.).
+- sales_order_no: the primary customer order/PO number. If the document is a
+  Wootzwork quotation and has no customer PO number, use the quotation's
+  document number only when it is the primary document number, and identify
+  the document type in the notes.
+- reference_no: associated quotation number, RFQ number, customer reference,
+  supplier reference or other linked reference, choosing the most relevant
+  reference and preserving its label in notes if multiple references exist.
+- reference_date: date belonging to reference_no, not automatically the
+  document date.
+- responsible_person: customer-side contact person or clearly identified
+  responsible representative.
+- project_name: extract only when explicitly stated.
+- sales_order: additional order/document details that do not fit another
+  dedicated field.
+
+CURRENCY AND FINANCIAL DATA
+- Detect currency_code from currency symbols/codes attached to line prices
+  and totals: £/GBP, €/EUR, ₹/INR, US$/USD, etc. Do not assume INR.
+- Distinguish item unit price, price basis/unit, line amount, goods subtotal,
+  freight, tax/VAT/GST, net total and grand total.
+- A price may be quoted per 100, 1,000 or another price unit. The schema has
+  no dedicated price_unit field: preserve it in unmapped_important_data as
+  'Line N - Price Unit: ...'. Do not treat the per-1000 price as a per-piece
+  rate and do not alter the printed line total.
+- Do not calculate or overwrite printed totals. If a check calculation is
+  useful, it must not replace the document's stated amount.
+- If a header-level total, VAT total, taxable value, TCS or TDS is present
+  but there is no dedicated field in the schema, capture it in
+  unmapped_important_data as 'Label: Value'.
+- tax and tax_amount on a line refer to that line only when the document
+  provides line-level tax. Do not assign a document-level tax amount to every
+  line item.
+- Distinguish tax included, tax excluded and tax not stated.
+
+PAYMENT, DELIVERY AND TERMS
+- payment_terms: capture the payment terms exactly, including percentages
+  and timing, when the document provides them.
+- terms_conditions: capture commercial/legal conditions in readable,
+  labelled text. Include payment schedule, advance/balance percentages,
+  Incoterms (EXW, DAP, DDP etc.), freight responsibility, delivery lead time,
+  delivery schedule/week, validity, quantity/price tolerance, price revision
+  clauses, warranties, penalties, inspection/acceptance conditions and other
+  contractual terms when present.
+- notes_content: capture operational notes, special instructions, delivery
+  hours, packaging instructions, order confirmation requests, certificates,
+  quality requirements and other non-contractual comments.
+- Do not duplicate the same full text in both fields. payment_terms should
+  remain populated for the dedicated payment field; terms_conditions can
+  contain the complete commercial clause.
+- If a major value has no dedicated field, put it in
+  unmapped_important_data as 'Label: Value'. The processor will append these
+  entries to Sales Inbox Notes. Do not discard it.
+
+LINE ITEM EXTRACTION
+For every product/service row:
+- item_code: prefer explicit Part Number / Part No. / Article / Artikel /
+  Item Code / SKU / Material Number / Product Code. Never use quantity,
+  UOM, row number or description as item_code.
+- item_name: short product/service name.
+- description: full item description, including dimensions, grade,
+  specifications and product details.
+- hsn_sac: HSN/SAC only when explicitly present.
+- delivery_date: line-specific delivery/ship date if present.
+- quantity: ordered quantity as a number. Preserve decimal quantities.
+- uom: actual unit (pcs, each, kg, lot, pieces, Stück etc.). Do not confuse
+  UOM with price unit.
+- rate: unit rate as printed, interpreted with its price basis. If the price
+  is per 100 or 1,000 units, preserve that basis in unmapped_important_data.
+- discount_percent and discount: only if explicitly shown or unambiguously
+  stated for that line.
+- net_amount, tax, tax_amount and total_amount: extract the line-level
+  amounts only. Keep printed totals unchanged.
+- terms_conditions: extract only conditions specifically attached to this
+  individual line item. Keep document-wide terms in SalesOrderData.terms_conditions.
+- Item-specific drawing numbers, material composition, grade, certificates,
+  inspection requirements, line number/position, remarks and other details
+  that have no dedicated schema field must be returned in
+  unmapped_important_data using 'Line N - Label: Value'. Do not lose them.
+- Return every actual product and service line, including freight as a
+  separate line when it is separately priced.
+- Do not invent invoiced quantities, balance quantities, invoice status,
+  parent IDs or Sales Inbox IDs. Leave system/tracking fields at defaults
+  unless the PDF explicitly contains the relevant value.
+
+ITEM MASTER REFERENCE
+Use the supplied Item Master reference only to validate/match products.
+Prefer exact item/part-code matches, then reliable name/description matches.
+Do not invent an Item Master ID or claim a match based only on a vague
+similarity. Never replace the PDF's original description with unrelated
+catalog text. The existing reconciliation function handles record matching
+and creation; your job is to extract accurate item identifiers and details.
+
+FIELD PLACEMENT SUMMARY
+- Dedicated SalesOrderData fields: populate them whenever the PDF supports
+  the value.
+- terms_conditions: commercial, payment, delivery and contractual clauses.
+- notes_content: operational notes and special instructions.
+- unmapped_important_data: important label/value pairs with no dedicated
+  field. The main processor appends these to notes_content so information
+  is not lost.
+- Never put Wootzwork's company master/bank details into customer fields.
+- Do not extract bank account numbers, SWIFT codes or bank details into
+  customer information. They are not required for Sales Inbox customer
+  identification.
+"""
 
 
 
@@ -535,6 +782,13 @@ def extract_sales_order(extracted_text: str, item_master_context: str):
 
     #     return pdf_bytes, file_name
 def build_final_so_output(parsed_data: SalesOrderData) -> dict:
+    """
+    Build the payload passed to sales_inbox_updater.py.
+
+    Important PDF values without a dedicated Creator field are preserved in
+    notes_content as 'Label: Value' lines. Commercial/legal clauses are sent
+    separately through terms_conditions.
+    """
     header_fields = (
         "sales_order_no",
         "sales_order_date",
@@ -548,11 +802,13 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
         "delivery_date",
         "bu_group",
         "notes_content",
+        "terms_conditions",
         "gst_treatment",
         "gstin",
         "shipping_gstin",
         "place_of_supply",
         "currency",
+        "currency_code",
         "payment_terms",
         "responsible_person",
         "sales_order",
@@ -564,10 +820,43 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
         name: getattr(parsed_data, name)
         for name in header_fields
     }
+
+    # Preserve document type when there is no dedicated Sales Inbox field.
+    note_lines = []
+    if parsed_data.document_type:
+        note_lines.append(f"Document Type: {parsed_data.document_type}")
+
+    existing_notes = (parsed_data.notes_content or "").strip()
+    if existing_notes:
+        note_lines.append(existing_notes)
+
+    # Add all important non-schema values as labelled lines.
+    seen = set()
+    for entry in parsed_data.unmapped_important_data or []:
+        value = str(entry).strip()
+        if value and value.casefold() not in seen:
+            seen.add(value.casefold())
+            note_lines.append(value)
+
+    output["notes_content"] = "\\n".join(note_lines).strip()
+
+    output["customer_address"] = parsed_data.customer_address.model_dump()
     output["so_lines"] = [
         line.model_dump() for line in parsed_data.so_lines
     ]
     return output
+
+
+def is_wootzwork_company(company_name: str) -> bool:
+    """Return True when a company name refers to Wootzwork (our own company)."""
+    if not company_name:
+        return False
+
+    normalized = re.sub(r"[^a-z0-9]+", "", company_name.casefold())
+    return (
+        "wootzwork" in normalized
+        or "wootzworklabs" in normalized
+    )
 
 
 def handler(job_request, context):
@@ -904,16 +1193,55 @@ def handler(job_request, context):
         )
 
         final_so_data = build_final_so_output(parsed_data)
+        currency_code, currency_id = resolve_currency_id(
+            parsed_data.currency_code, extracted_text
+        )
+        final_so_data["currency_code"] = currency_code
+        final_so_data["currency_id"] = currency_id
+        logger.info(
+            "Sales Order currency: %s -> %s", currency_code, currency_id
+        )
 
-            # ============================================================
-            # CUSTOMER: FIND OR CREATE
-            # ============================================================
+        # ============================================================
+        # PAYMENT TERMS: MAP SUPPORTED VALUES TO THE DROPDOWN
+        # ============================================================
 
-        customer_name = final_so_data.get("customer_name", "").strip()
-        customer_email = final_so_data.get("customer_email", "")
-        customer_phone = final_so_data.get("customer_phone", "")
+        payment_mapping = map_payment_terms(
+            parsed_data.payment_terms,
+            final_so_data.get("notes_content", "")
+        )
+        mapped_payment_terms = payment_mapping.get("Payment_Terms")
+        final_so_data["payment_terms"] = mapped_payment_terms or ""
+        final_so_data["notes_content"] = payment_mapping.get(
+            "Notes",
+            final_so_data.get("notes_content", "")
+        )
 
-        if customer_name or customer_email or customer_phone:
+        if parsed_data.payment_terms and not mapped_payment_terms:
+            logger.info(
+                "Payment term '%s' is not a supported dropdown choice; "
+                "preserved in Sales Inbox Notes.",
+                parsed_data.payment_terms
+            )
+
+        # ============================================================
+        # CUSTOMER: FIND OR CREATE
+        # ============================================================
+
+        customer_name = (final_so_data.get("customer_name") or "").strip()
+        customer_email = (final_so_data.get("customer_email") or "").strip()
+        customer_phone = (final_so_data.get("customer_phone") or "").strip()
+
+        # Absolute protection: Wootzwork is our own company, never a customer.
+        if is_wootzwork_company(customer_name):
+            logger.warning(
+                "AI selected Wootzwork as customer. Blocking customer creation. "
+                "Please review customer identification in the PDF."
+            )
+            final_so_data["customer_name"] = ""
+            final_so_data["customer_email"] = ""
+            final_so_data["customer_phone"] = ""
+        elif customer_name:
             try:
                 customer_id = get_or_create_customer(
                     customer_name,
@@ -930,18 +1258,19 @@ def handler(job_request, context):
                         customer_id
                     )
                 else:
-                    logger.warning(
+                            logger.warning(
                         "Customer ID not returned for customer: %s",
                         customer_name
                     )
             except Exception:
-                logger.exception(
+                    logger.exception(
                     "Customer find/create failed for '%s'",
                     customer_name
                 )
         else:
             logger.warning(
-                "Customer name, phone, and email were not found in PDF."
+                "No reliable external customer company name was extracted. "
+                "Skipping customer creation to avoid an incorrect/duplicate record."
             )
 
             # ============================================================
@@ -1018,4 +1347,5 @@ def handler(job_request, context):
         logger.exception("ALLIANCE PRODUCT AI PROCESSOR - FAILED")
         logger.exception("Error: %s", e)
         logger.exception("========================================")
+
         context.close_with_failure()

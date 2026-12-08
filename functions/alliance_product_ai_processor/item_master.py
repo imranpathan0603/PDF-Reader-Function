@@ -588,7 +588,7 @@ CREATOR_ITEM_FORM = os.getenv("CREATOR_ITEM_FORM", "")
 
 ITEM_MASTER_CODE_FIELD = os.getenv(
     "ITEM_MASTER_CODE_FIELD",
-    "Item_Code",
+    "Item_ID",
 )
 ITEM_MASTER_NAME_FIELD = os.getenv(
     "ITEM_MASTER_NAME_FIELD",
@@ -596,7 +596,7 @@ ITEM_MASTER_NAME_FIELD = os.getenv(
 )
 ITEM_MASTER_SKU_FIELD = os.getenv(
     "ITEM_MASTER_SKU_FIELD",
-    "SKU",
+    "",
 )
 
 ITEM_MASTER_ITEM_TYPE_FIELD = os.getenv(
@@ -605,7 +605,7 @@ ITEM_MASTER_ITEM_TYPE_FIELD = os.getenv(
 )
 ITEM_MASTER_DESCRIPTION_FIELD = os.getenv(
     "ITEM_MASTER_DESCRIPTION_FIELD",
-    "Description",
+    "Item_Description",
 )
 ITEM_MASTER_HSN_FIELD = os.getenv(
     "ITEM_MASTER_HSN_FIELD",
@@ -613,11 +613,11 @@ ITEM_MASTER_HSN_FIELD = os.getenv(
 )
 ITEM_MASTER_UOM_FIELD = os.getenv(
     "ITEM_MASTER_UOM_FIELD",
-    "UOM",
+    "Purchase_Unit",
 )
 ITEM_MASTER_RATE_FIELD = os.getenv(
     "ITEM_MASTER_RATE_FIELD",
-    "Rate",
+    "Cost_Price",
 )
 
 
@@ -825,22 +825,45 @@ def create_item_master_record(item_data):
     )
 
     record = {}
+
+    # Actual Item Master API names from the supplied Creator screenshots.
+    # Item_ID stores the extracted part number / item code.
     if item_code:
         record[ITEM_MASTER_CODE_FIELD] = item_code
-    record[ITEM_MASTER_ITEM_TYPE_FIELD] = "Goods"
-    if item_code:
-        record[ITEM_MASTER_SKU_FIELD] = item_code
+
+    if item_data.get("item_type") or ITEM_MASTER_ITEM_TYPE_FIELD:
+        record[ITEM_MASTER_ITEM_TYPE_FIELD] = (
+            str(item_data.get("item_type") or "Goods").strip()
+        )
+
+    # Item_Name is retained as the configured field. Confirm its Creator
+    # field type before deployment; if it is a lookup/number field, pass
+    # the related Creator record ID instead of the display name.
     if item_name:
         record[ITEM_MASTER_NAME_FIELD] = item_name
+
     if description:
         record[ITEM_MASTER_DESCRIPTION_FIELD] = description
+
     if hsn_sac:
         record[ITEM_MASTER_HSN_FIELD] = hsn_sac
-    if uom:
-        record[ITEM_MASTER_UOM_FIELD] = uom
+
+    # Purchase_Unit is a lookup in the supplied Item Master.
+    # Never send a UOM label such as "Each" into a lookup field.
+    # Only send a resolved Creator lookup ID.
+    uom_id = item_data.get("purchase_unit_id") or item_data.get("uom_id")
+    if uom_id not in ("", None):
+        record[ITEM_MASTER_UOM_FIELD] = str(uom_id)
+
     if rate not in ("", None):
-        record[ITEM_MASTER_RATE_FIELD] = rate
-    record['From_PDF'] = True
+        try:
+            record[ITEM_MASTER_RATE_FIELD] = float(rate)
+        except (TypeError, ValueError):
+            print(f"WARNING: Invalid cost price {rate!r}; omitting Cost_Price.")
+
+    # Source flags: this record is being created by Catalyst from a PDF.
+    record["From_PDF"] = True
+    record["Import_by_catalyst"] = True
 
     payload = {
         "data": record,
@@ -1079,14 +1102,9 @@ def reconcile_so_items_with_item_master(
             ] = hsn_sac
 
         # UOM
-        uom = str(
-            line_data.get("uom") or ""
-        ).strip()
-
-        if uom:
-            local_created_record[
-                ITEM_MASTER_UOM_FIELD
-            ] = uom
+        uom_id = line_data.get("purchase_unit_id") or line_data.get("uom_id")
+        if uom_id not in ("", None):
+            local_created_record[ITEM_MASTER_UOM_FIELD] = str(uom_id)
 
         # Rate
         rate = line_data.get("rate")
