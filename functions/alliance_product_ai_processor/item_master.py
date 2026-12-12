@@ -581,44 +581,181 @@ def fetch_item_master(
 
 
 # ============================================================
+# GENERIC CREATOR REPORT FETCHER & UOM RESOLVER
+# ============================================================
+
+def fetch_creator_report(report_name, max_pages=10, page_size=1000, criteria=None):
+    """Fetch records from any Zoho Creator report using cached OAuth token."""
+    if not CREATOR_OWNER or not CREATOR_APP or not report_name:
+        raise RuntimeError(
+            "CREATOR_OWNER, CREATOR_APP, and report_name are required."
+        )
+
+    token_data = get_access_token()
+    access_token = token_data["access_token"]
+    api_base = (token_data.get("api_domain") or CREATOR_API_URL).rstrip("/")
+    url = f"{api_base}/creator/v2.1/data/{CREATOR_OWNER}/{CREATOR_APP}/report/{report_name}"
+
+    all_records = []
+    record_cursor = None
+    seen_cursors = set()
+
+    for _ in range(max_pages):
+        headers = {
+            "Authorization": f"Zoho-oauthtoken {access_token}",
+            "Accept": "application/json",
+        }
+        if CREATOR_ENVIRONMENT != "production":
+            headers["environment"] = CREATOR_ENVIRONMENT
+        if record_cursor:
+            headers["record_cursor"] = record_cursor
+
+        params = {"max_records": page_size, "field_config": "all"}
+        if criteria:
+            params["criteria"] = criteria
+
+        response = requests.get(url, headers=headers, params=params, timeout=30)
+
+        if response.status_code == 204:
+            break
+        if response.status_code != 200:
+            try:
+                err_body = response.json()
+            except ValueError:
+                err_body = None
+            if isinstance(err_body, dict) and err_body.get("code") == 9280:
+                break
+            raise RuntimeError(
+                f"Creator report '{report_name}' HTTP {response.status_code}: {response.text[:2000]}"
+            )
+
+        body = response.json()
+        if body.get("code") == 9280:
+            break
+        if body.get("code") != 3000:
+            raise RuntimeError(f"Creator report '{report_name}' error: {body}")
+
+        records = body.get("data", [])
+        if isinstance(records, list):
+            all_records.extend(r for r in records if isinstance(r, dict))
+
+        next_cursor = response.headers.get("record_cursor")
+        if next_cursor is None or str(next_cursor).casefold() in ("", "null", "none"):
+            break
+        next_cursor = str(next_cursor)
+        if next_cursor in seen_cursors or next_cursor == record_cursor:
+            break
+        seen_cursors.add(next_cursor)
+        record_cursor = next_cursor
+
+    return all_records
+
+
+_UOM_ALIASES = {
+    "pc": ["pcs", "pc", "piece", "pieces", "nos", "no", "ea", "each", "unit", "units", "stuck", "stueck"],
+    "pcs": ["pcs", "pc", "piece", "pieces", "nos", "no", "ea", "each", "stuck", "stueck"],
+    "piece": ["pcs", "pc", "piece", "pieces", "nos", "ea", "each"],
+    "pieces": ["pcs", "pc", "piece", "pieces", "nos", "ea", "each"],
+    "nos": ["nos", "no", "number", "numbers", "pcs", "ea", "each"],
+    "no": ["nos", "no", "number", "pcs"],
+    "each": ["each", "ea", "pcs", "nos", "pc"],
+    "ea": ["ea", "each", "pcs", "nos", "pc"],
+    "kg": ["kg", "kgs", "kilogram", "kilograms"],
+    "kgs": ["kg", "kgs", "kilogram", "kilograms"],
+    "gm": ["gm", "g", "gram", "grams"],
+    "g": ["g", "gm", "gram", "grams"],
+    "ltr": ["l", "ltr", "ltrs", "liter", "liters", "litre", "litres"],
+    "l": ["l", "ltr", "liter", "litre"],
+    "mtr": ["m", "mtr", "mtrs", "meter", "meters", "metre", "metres"],
+    "m": ["m", "mtr", "meter", "metre"],
+    "mm": ["mm", "millimeter", "millimetre"],
+    "set": ["set", "sets"],
+    "box": ["box", "boxes"],
+    "lot": ["lot", "lots"],
+    "pair": ["pair", "pairs", "prs"],
+    "roll": ["roll", "rolls"],
+    "pkt": ["pkt", "pack", "packet", "packets"],
+}
+
+
+def resolve_uom_id(uom_text, uom_records):
+    """
+    Resolve a PDF UOM string (e.g. 'pcs', 'NOS', 'kg') to Unit_of_Measurement.ID.
+    Returns None if uom_text is empty or no matching UOM record exists.
+    """
+    raw = str(uom_text or "").strip()
+    if not raw or not isinstance(uom_records, list):
+        return None
+
+    norm = re.sub(r"[^a-z0-9]+", "", raw.casefold())
+    if not norm:
+        return None
+
+    candidates = [norm]
+    for alias in _UOM_ALIASES.get(norm, []):
+        alias_norm = re.sub(r"[^a-z0-9]+", "", alias.casefold())
+        if alias_norm and alias_norm not in candidates:
+            candidates.append(alias_norm)
+
+    # First pass: exact Symbol or Name match on raw normalized value
+    for rec in uom_records:
+        if not isinstance(rec, dict):
+            continue
+        rec_id = str(rec.get("ID") or "").strip()
+        if not rec_id:
+            continue
+        sym_norm = re.sub(r"[^a-z0-9]+", "", str(rec.get("Symbol") or "").casefold())
+        name_norm = re.sub(r"[^a-z0-9]+", "", str(rec.get("Name") or "").casefold())
+        if norm in (sym_norm, name_norm):
+            return rec_id
+
+    # Second pass: alias candidates
+    for cand in candidates[1:]:
+        for rec in uom_records:
+            if not isinstance(rec, dict):
+                continue
+            rec_id = str(rec.get("ID") or "").strip()
+            if not rec_id:
+                continue
+            sym_norm = re.sub(r"[^a-z0-9]+", "", str(rec.get("Symbol") or "").casefold())
+            name_norm = re.sub(r"[^a-z0-9]+", "", str(rec.get("Name") or "").casefold())
+            if cand in (sym_norm, name_norm):
+                return rec_id
+
+    return None
+
+
+# ============================================================
 # ITEM MASTER CREATE / COMPARE HELPERS
 # ============================================================
 
-CREATOR_ITEM_FORM = os.getenv("CREATOR_ITEM_FORM", "")
+CREATOR_ITEM_FORM = os.getenv("CREATOR_ITEM_FORM", "Item_Master")
 
-ITEM_MASTER_CODE_FIELD = os.getenv(
-    "ITEM_MASTER_CODE_FIELD",
-    "Item_ID",
-)
-ITEM_MASTER_NAME_FIELD = os.getenv(
-    "ITEM_MASTER_NAME_FIELD",
-    "Item_Name",
-)
-ITEM_MASTER_SKU_FIELD = os.getenv(
-    "ITEM_MASTER_SKU_FIELD",
-    "",
-)
+ITEM_MASTER_CODE_FIELD = os.getenv("ITEM_MASTER_CODE_FIELD", "Item_ID")
+ITEM_MASTER_NAME_FIELD = os.getenv("ITEM_MASTER_NAME_FIELD", "Item_Name")
+ITEM_MASTER_ITEM_TYPE_FIELD = os.getenv("ITEM_MASTER_ITEM_TYPE_FIELD", "Item_Type")
+ITEM_MASTER_MATERIAL_TYPE_FIELD = "Material_Type"
+ITEM_MASTER_DESCRIPTION_FIELD = os.getenv("ITEM_MASTER_DESCRIPTION_FIELD", "Item_Description")
+ITEM_MASTER_HSN_FIELD = os.getenv("ITEM_MASTER_HSN_FIELD", "HSN_SAC")
+# Sales_Inbox1.Load_Item_Details4 reads Unit and Selling_Price from Item_Master.
+ITEM_MASTER_UOM_FIELD = os.getenv("ITEM_MASTER_UOM_FIELD", "Unit")
+ITEM_MASTER_RATE_FIELD = os.getenv("ITEM_MASTER_RATE_FIELD", "Selling_Price")
 
-ITEM_MASTER_ITEM_TYPE_FIELD = os.getenv(
-    "ITEM_MASTER_ITEM_TYPE_FIELD",
-    "Item_Type",
-)
-ITEM_MASTER_DESCRIPTION_FIELD = os.getenv(
-    "ITEM_MASTER_DESCRIPTION_FIELD",
-    "Item_Description",
-)
-ITEM_MASTER_HSN_FIELD = os.getenv(
-    "ITEM_MASTER_HSN_FIELD",
-    "HSN_SAC",
-)
-ITEM_MASTER_UOM_FIELD = os.getenv(
-    "ITEM_MASTER_UOM_FIELD",
-    "Purchase_Unit",
-)
-ITEM_MASTER_RATE_FIELD = os.getenv(
-    "ITEM_MASTER_RATE_FIELD",
-    "Cost_Price",
-)
+# Mandatory/default values for every Item Master record created from a PDF.
+DEFAULT_ITEM_UNIT_ID = "444935000000070002"
+DEFAULT_SELLING_ACCOUNT_ID = "444935000000079070"
+DEFAULT_PURCHASE_ACCOUNT_ID = "444935000000079030"
+DEFAULT_INTER_STATE_TAX_RATE_ID = "444935000000044018"
+DEFAULT_INTRA_STATE_TAX_RATE_ID = "444935000000044008"
+
+VALID_ITEM_TYPES = {"goods": "Goods", "service": "Service"}
+VALID_MATERIAL_TYPES = {
+    "rm": "RM",
+    "consumables": "Consumables",
+    "fg": "FG",
+    "wip": "WIP",
+    "service": "Service",
+}
 
 
 def _creator_value_to_text(value) -> str:
@@ -682,32 +819,26 @@ def _get_record_field_value(record, field_names):
 
 
 def get_item_master_code(record):
-    """Extract Item Code / Part Number / SKU / Item ID."""
+    """Extract Item_ID / Item Code from an Item_Master record."""
     return _get_record_field_value(
         record,
         [
             ITEM_MASTER_CODE_FIELD,
+            "Item_ID",
+            "Item ID",
             "Item_Code",
             "Item Code",
             "Part_Number",
             "Part Number",
-            "Part_No",
-            "Part No",
             "SKU",
-            "Sku",
-            "Item_ID",
-            "Item ID",
-            "ItemId",
-            "item_code",
-            "part_number",
-            "sku",
             "item_id",
+            "item_code",
         ],
     )
 
 
 def get_item_master_name(record):
-    """Extract Item Name."""
+    """Extract Item_Name from an Item_Master record."""
     return _get_record_field_value(
         record,
         [
@@ -729,22 +860,23 @@ def find_item_master_match(
     sku="00"
 ):
     """
-    Compare an SO line with Item Master.
+    Compare an SO line with Item_Master records.
 
     Priority:
-        1. Item Code / Part Number / SKU
-        2. Item Name
-        """
+        1. Item_ID (normalized)
+        2. Item_Name (normalized)
+    """
     normalized_code = normalize_item_value(item_code)
     normalized_name = normalize_item_value(item_name)
 
-    for record in item_master_records:
-        if normalized_code:
+    if normalized_code:
+        for record in item_master_records:
             existing_code = get_item_master_code(record)
             if existing_code and normalize_item_value(existing_code) == normalized_code:
                 return record
 
-        if normalized_name:
+    if normalized_name:
+        for record in item_master_records:
             existing_name = get_item_master_name(record)
             if existing_name and normalize_item_value(existing_name) == normalized_name:
                 return record
@@ -780,11 +912,10 @@ def _extract_created_record(body):
 
 def create_item_master_record(item_data):
     """
-    Create a missing Item Master record in Zoho Creator.
+    Create a missing Item_Master record in Zoho Creator.
 
-    Only PDF-extracted SO-line data is used.
-    Creator form workflows/schedules are skipped with
-    skip_workflow=["all"].
+    - Only PDF-extracted values are assigned; missing fields are omitted (left empty).
+    - Creator form workflows and validations run normally.
     """
     if not isinstance(item_data, dict):
         raise ValueError("item_data must be a dictionary.")
@@ -796,21 +927,20 @@ def create_item_master_record(item_data):
         raise RuntimeError("Missing environment variable: CREATOR_APP")
 
     if not CREATOR_ITEM_FORM:
-        raise RuntimeError(
-            "Missing environment variable: CREATOR_ITEM_FORM"
-        )
+        raise RuntimeError("Missing environment variable: CREATOR_ITEM_FORM")
 
     item_code = str(item_data.get("item_code") or "").strip()
     item_name = str(item_data.get("item_name") or "").strip()
     description = str(item_data.get("description") or "").strip()
     hsn_sac = str(item_data.get("hsn_sac") or "").strip()
-    uom = str(item_data.get("uom") or "").strip()
-    rate = item_data.get("rate", 0)
+    raw_item_type = str(item_data.get("item_type") or "").strip()
+    raw_material_type = str(item_data.get("material_type") or "").strip()
+    rate = item_data.get("rate")
 
-    if not item_code and not item_name:
+    if not item_name:
         raise ValueError(
-            "Cannot create Item Master record because both "
-            "item_code and item_name are empty."
+            "Cannot create Item Master record because Item_Name is mandatory "
+            "and was not extracted from the PDF."
         )
 
     token_data = get_access_token()
@@ -826,21 +956,17 @@ def create_item_master_record(item_data):
 
     record = {}
 
-    # Actual Item Master API names from the supplied Creator screenshots.
-    # Item_ID stores the extracted part number / item code.
-    if item_code:
-        record[ITEM_MASTER_CODE_FIELD] = item_code
+    # Item_ID must remain empty; do not map any PDF value into this field.
+    # Item_Name is mandatory for every new Item Master record.
+    record[ITEM_MASTER_NAME_FIELD] = item_name
 
-    if item_data.get("item_type") or ITEM_MASTER_ITEM_TYPE_FIELD:
-        record[ITEM_MASTER_ITEM_TYPE_FIELD] = (
-            str(item_data.get("item_type") or "Goods").strip()
-        )
+    # All PDF-created item records must use Goods, regardless of PDF item type.
+    record[ITEM_MASTER_ITEM_TYPE_FIELD] = "Goods"
 
-    # Item_Name is retained as the configured field. Confirm its Creator
-    # field type before deployment; if it is a lookup/number field, pass
-    # the related Creator record ID instead of the display name.
-    if item_name:
-        record[ITEM_MASTER_NAME_FIELD] = item_name
+    # Optional picklist: Material_Type
+    normalized_material = VALID_MATERIAL_TYPES.get(raw_material_type.casefold())
+    if normalized_material:
+        record[ITEM_MASTER_MATERIAL_TYPE_FIELD] = normalized_material
 
     if description:
         record[ITEM_MASTER_DESCRIPTION_FIELD] = description
@@ -848,27 +974,33 @@ def create_item_master_record(item_data):
     if hsn_sac:
         record[ITEM_MASTER_HSN_FIELD] = hsn_sac
 
-    # Purchase_Unit is a lookup in the supplied Item Master.
-    # Never send a UOM label such as "Each" into a lookup field.
-    # Only send a resolved Creator lookup ID.
-    uom_id = item_data.get("purchase_unit_id") or item_data.get("uom_id")
-    if uom_id not in ("", None):
-        record[ITEM_MASTER_UOM_FIELD] = str(uom_id)
+    # Unit is mandatory: use the PDF-mapped Creator UOM lookup ID, or default.
+    uom_id = item_data.get("uom_id") or item_data.get("purchase_unit_id")
+    record[ITEM_MASTER_UOM_FIELD] = str(uom_id or DEFAULT_ITEM_UNIT_ID)
 
+    # Required Item Master defaults for every PDF-created item.
+    record["Sellable"] = True
+    record["Purchaseable"] = True
+    record["Selling_Account"] = DEFAULT_SELLING_ACCOUNT_ID
+    record["Purchase_Account"] = DEFAULT_PURCHASE_ACCOUNT_ID
+    # Default tax-rate lookup records for every PDF-created Item Master.
+    record["Inter_State_Tax_Rate"] = DEFAULT_INTER_STATE_TAX_RATE_ID
+    record["Intra_State_Tax_Rate"] = DEFAULT_INTRA_STATE_TAX_RATE_ID
+
+    # Selling_Price: assign only if a rate was actually extracted from the PDF.
     if rate not in ("", None):
         try:
-            record[ITEM_MASTER_RATE_FIELD] = float(rate)
+            rate_val = float(rate)
+            if rate_val > 0:
+                record[ITEM_MASTER_RATE_FIELD] = rate_val
         except (TypeError, ValueError):
-            print(f"WARNING: Invalid cost price {rate!r}; omitting Cost_Price.")
+            print(f"WARNING: Invalid selling price {rate!r}; omitting Selling_Price.")
 
-    # Source flags: this record is being created by Catalyst from a PDF.
     record["From_PDF"] = True
-    record["Import_by_catalyst"] = True
+    record["Is_Restrict_Validation"] = True
 
-    payload = {
-        "data": record,
-        "skip_workflow": ["all"],
-    }
+    # Do not pass skip_workflow: Creator workflows and validations must run.
+    payload = {"data": record}
     headers = {
         "Authorization": f"Zoho-oauthtoken {access_token}",
         "Accept": "application/json",
@@ -924,22 +1056,23 @@ def create_item_master_record(item_data):
         "record": created_record,
     }
 
+
 def reconcile_so_items_with_item_master(
     so_lines,
     item_master_records,
+    uom_records=None,
 ):
     """
     Compare every extracted SO line with Item Master.
 
     Existing item -> no creation.
-    Missing item -> create using available PDF data.
+    Missing item -> create using available PDF data (skipping Creator validations).
     Missing code -> compare by Item Name.
     Missing code + name -> skip.
 
     Newly created items are added to the local cache to prevent
     duplicate creation within the same PDF.
     """
-
     if not isinstance(so_lines, list):
         raise ValueError("so_lines must be a list.")
 
@@ -949,186 +1082,130 @@ def reconcile_so_items_with_item_master(
     reconciliation = []
 
     for index, line in enumerate(so_lines, start=1):
-
-        # --------------------------------------------------------
-        # Convert Pydantic model / dictionary to dictionary
-        # --------------------------------------------------------
         if hasattr(line, "model_dump"):
             line_data = line.model_dump()
-
         elif isinstance(line, dict):
             line_data = dict(line)
-
         else:
             print(f"Skipping invalid SO line {index}")
-
             reconciliation.append({
                 "line_number": index,
                 "status": "SKIPPED",
                 "reason": "Invalid SO line structure.",
             })
-
             continue
 
-        # --------------------------------------------------------
-        # Extract Item Code and Item Name
-        # --------------------------------------------------------
-        item_code = str(
-            line_data.get("item_code") or ""
-        ).strip()
+        item_code = str(line_data.get("item_code") or "").strip()
+        item_name = str(line_data.get("item_name") or "").strip()
 
-        item_name = str(
-            line_data.get("item_name") or ""
-        ).strip()
+        # Only use a UOM lookup ID that exists in the fetched Creator UOM report.
+        # If the extracted ID is invalid, resolve from the PDF UOM text instead.
+        if isinstance(uom_records, list) and uom_records:
+            valid_uom_ids = {
+                str(rec.get("ID") or "").strip()
+                for rec in uom_records
+                if isinstance(rec, dict) and rec.get("ID") not in (None, "")
+            }
+            supplied_uom_id = str(
+                line_data.get("uom_id") or line_data.get("purchase_unit_id") or ""
+            ).strip()
+            if supplied_uom_id not in valid_uom_ids:
+                line_data.pop("uom_id", None)
+                line_data.pop("purchase_unit_id", None)
+                resolved_uom_id = resolve_uom_id(line_data.get("uom"), uom_records)
+                if resolved_uom_id:
+                    line_data["uom_id"] = resolved_uom_id
 
-        # --------------------------------------------------------
-        # Compare with existing Item Master
-        # --------------------------------------------------------
         existing_record = find_item_master_match(
             item_code=item_code,
             item_name=item_name,
             item_master_records=item_master_records,
-            item_type="item",
-            sku=item_code
-            
         )
 
-        # --------------------------------------------------------
-        # ITEM EXISTS
-        # --------------------------------------------------------
         if existing_record:
-
             reconciliation.append({
                 "line_number": index,
                 "status": "EXISTS",
                 "item_code": item_code,
                 "item_name": item_name,
+                "uom_id": line_data.get("uom_id"),
                 "item_master": existing_record,
             })
-
             print(
                 f"SO line {index}: Item Master exists. "
                 f"Code={item_code}, Name={item_name}"
             )
-
             continue
 
-        # --------------------------------------------------------
-        # NO CODE + NO NAME
-        # --------------------------------------------------------
-        if not item_code and not item_name:
-
+        if not item_name:
             reconciliation.append({
                 "line_number": index,
                 "status": "SKIPPED",
-                "reason": (
-                    "No item_code and no item_name were "
-                    "extracted from PDF."
-                ),
+                "reason": "Item_Name is mandatory and was not extracted from PDF; Item Master was not created.",
                 "item_code": "",
                 "item_name": "",
+                "uom_id": line_data.get("uom_id"),
             })
-
             print(
                 f"SO line {index}: skipped because "
                 "item_code and item_name are both empty."
             )
-
             continue
 
-        # --------------------------------------------------------
-        # ITEM DOES NOT EXIST
-        # CREATE NEW ITEM MASTER
-        # --------------------------------------------------------
         print(
             f"SO line {index}: Item Master not found. "
             f"Creating Code={item_code}, Name={item_name}"
         )
 
-        created_result = create_item_master_record(
-            line_data
-        )
-
+        created_result = create_item_master_record(line_data)
         if not isinstance(created_result, dict):
             raise RuntimeError(
-                "create_item_master_record returned "
-                "an invalid response."
+                "create_item_master_record returned an invalid response."
             )
 
-        created_record = created_result.get(
-            "record",
-            {}
-        )
-
-        # --------------------------------------------------------
-        # Build local Item Master record
-        # --------------------------------------------------------
+        created_record = created_result.get("record", {})
         local_created_record = dict(
-            created_record
-            if isinstance(created_record, dict)
-            else {}
+            created_record if isinstance(created_record, dict) else {}
         )
 
-        # Item Code
-        if item_code:
-            local_created_record[
-                ITEM_MASTER_CODE_FIELD
-            ] = item_code
+        # Item_ID intentionally remains empty; only Item_Name is populated.
+        local_created_record.pop(ITEM_MASTER_CODE_FIELD, None)
+        local_created_record[ITEM_MASTER_NAME_FIELD] = item_name
+        local_created_record[ITEM_MASTER_ITEM_TYPE_FIELD] = "Goods"
+        local_created_record["Sellable"] = True
+        local_created_record["Purchasable"] = True
+        local_created_record["Selling_Account"] = DEFAULT_SELLING_ACCOUNT_ID
+        local_created_record["Purchase_Account"] = DEFAULT_PURCHASE_ACCOUNT_ID
+        local_created_record["Inter_State_Tax_Rate"] = DEFAULT_INTER_STATE_TAX_RATE_ID
+        local_created_record["Intra_State_Tax_Rate"] = DEFAULT_INTRA_STATE_TAX_RATE_ID
 
-        # Item Name 
-        if item_name:
-            local_created_record[
-                ITEM_MASTER_NAME_FIELD
-            ] = item_name
-
-        # Description
-        description = str(
-            line_data.get("description") or ""
-        ).strip()
-
+        description = str(line_data.get("description") or "").strip()
         if description:
-            local_created_record[
-                ITEM_MASTER_DESCRIPTION_FIELD
-            ] = description
+            local_created_record[ITEM_MASTER_DESCRIPTION_FIELD] = description
 
-        # HSN/SAC
-        hsn_sac = str(
-            line_data.get("hsn_sac") or ""
-        ).strip()
-
+        hsn_sac = str(line_data.get("hsn_sac") or "").strip()
         if hsn_sac:
-            local_created_record[
-                ITEM_MASTER_HSN_FIELD
-            ] = hsn_sac
+            local_created_record[ITEM_MASTER_HSN_FIELD] = hsn_sac
 
-        # UOM
-        uom_id = line_data.get("purchase_unit_id") or line_data.get("uom_id")
-        if uom_id not in ("", None):
-            local_created_record[ITEM_MASTER_UOM_FIELD] = str(uom_id)
+        uom_id = line_data.get("uom_id") or line_data.get("purchase_unit_id") or DEFAULT_ITEM_UNIT_ID
+        local_created_record[ITEM_MASTER_UOM_FIELD] = str(uom_id)
 
-        # Rate
         rate = line_data.get("rate")
-
         if rate not in ("", None):
-            local_created_record[
-                ITEM_MASTER_RATE_FIELD
-            ] = rate
+            try:
+                if float(rate) > 0:
+                    local_created_record[ITEM_MASTER_RATE_FIELD] = float(rate)
+            except (TypeError, ValueError):
+                pass
 
-        # --------------------------------------------------------
-        # Add newly created record to local cache
-        # --------------------------------------------------------
-        item_master_records.append(
-            local_created_record
-        )
+        item_master_records.append(local_created_record)
 
-        # --------------------------------------------------------
-        # Add CREATED result
-        # --------------------------------------------------------
         reconciliation.append({
             "line_number": index,
             "status": "CREATED",
             "item_code": item_code,
             "item_name": item_name,
+            "uom_id": line_data.get("uom_id"),
             "item_master": local_created_record,
         })
 
@@ -1137,9 +1214,6 @@ def reconcile_so_items_with_item_master(
             f"Code={item_code}, Name={item_name}"
         )
 
-    # ============================================================
-    # Return ONLY AFTER ALL SO LINES are processed
-    # ============================================================
     return {
         "so_lines": so_lines,
         "reconciliation": reconciliation,

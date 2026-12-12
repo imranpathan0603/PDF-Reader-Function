@@ -9,7 +9,7 @@ import logging
 import os
 
 import re
-from typing import Literal
+from typing import Literal, Optional
 
 
 from creator_tracking import map_payment_terms
@@ -27,13 +27,11 @@ from sales_inbox_updater import process_sales_inbox_so
 from customer_service import get_or_create_customer
 
 
-
-
 from item_master import (
-        fetch_item_master,
-        reconcile_so_items_with_item_master,
-    )
-
+    fetch_creator_report,
+    fetch_item_master,
+    reconcile_so_items_with_item_master,
+)
 
 
 logger = logging.getLogger()
@@ -41,89 +39,73 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
-
 MAX_PDF_BYTES = 10 * 1024 * 1024
 
 MAX_PDF_TEXT_CHARS = 80000
 
 
-
 class SOLineItem(BaseModel):
 
     item_code: str = Field(
-
-            default="",
-
-            description=(
-
-                "Part Number first; Part Number. "
-
-                "Never use description, quantity, or UOM as item_code."
-
-            ),
-
-        )
+        default="",
+        description=(
+            "Explicit Part Number / Article / Item Code / SKU / Material Number from the PDF. "
+            "Leave empty if not printed. Never use description, quantity, or UOM as item_code."
+        ),
+    )
 
     item_name: str = Field(
         default="",
-        description="Item/product name exactly as shown in the document."
+        description="Item/product name exactly as shown in the document. Empty string if not printed.",
+    )
+
+    item_type: Literal["Goods", "Service", ""] = Field(
+        default="",
+        description="'Goods' for physical items or 'Service' for freight/services/tooling when clear; empty if unknown.",
+    )
+
+    material_type: Literal["RM", "Consumables", "FG", "WIP", "Service", ""] = Field(
+        default="",
+        description="Material type only if clearly identifiable ('RM', 'Consumables', 'FG', 'WIP', 'Service'); otherwise empty string.",
     )
 
     description: str = Field(
         default="",
         description=(
-            "Detailed product description. Preserve specifications, dimensions, "
-            "grade, material and drawing references when they describe the item."
-        )
+            "Detailed product description from the PDF. Preserve specifications, dimensions, "
+            "grade, material and drawing references when printed. Empty string if absent."
+        ),
     )
 
-    hsn_sac: str = Field(default="", description="HSN or SAC Code")
+    hsn_sac: str = Field(default="", description="HSN or SAC Code if printed, else empty string")
 
-    delivery_date: str = Field(default="", description="Delivery / Ship Date")
+    delivery_date: str = Field(default="", description="Line-specific delivery/ship date if printed, else empty string")
 
-    quantity: float = Field(default=0.0, description="Quantity ordered")
+    quantity: Optional[float] = Field(default=None, description="Quantity ordered if printed, else null")
 
-    uom: str = Field(default="pcs", description="Unit of Measurement")
+    uom: str = Field(default="", description="Unit of Measurement exactly as printed (e.g. pcs, NOS, kg); empty string if not printed")
 
-    rate: float = Field(default=0.0, description="Unit rate")
+    rate: Optional[float] = Field(default=None, description="Unit rate if printed, else null")
 
-    discount_percent: float = Field(default=0.0, description="Discount percentage")
+    discount_percent: Optional[float] = Field(default=None, description="Discount percentage if printed for this line, else null")
 
-    discount: float = Field(default=0.0, description="Discount amount")
+    discount: Optional[float] = Field(default=None, description="Discount amount if printed for this line, else null")
 
-    net_amount: float = Field(default=0.0, description="Net amount")
+    net_amount: Optional[float] = Field(default=None, description="Net line amount if printed, else null")
 
-    tax: str = Field(default="", description="Tax")
+    tax: str = Field(default="", description="Line tax rate or label (e.g. '18%', 'GST 18%', 'IGST 18%') if printed, else empty string")
 
-    tax_amount: float = Field(default=0.0, description="Tax amount")
+    tax_amount: Optional[float] = Field(default=None, description="Line tax amount if printed, else null")
 
     terms_conditions: str = Field(
         default="",
         description=(
             "Terms or special conditions applying specifically to this line item, "
-            "not general document-wide payment or delivery terms."
+            "not general document-wide payment or delivery terms. Empty string if none."
         ),
     )
 
-    total_amount: float = Field(default=0.0, description="Total line amount")
-
-    total_invoiced_qty: float = Field(default=0.0, description="Invoiced quantity")
-
-    balance_qty: float = Field(default=0.0, description="Balance quantity")
-
-    total_invoiced_percent: float = Field(
-
-            default=0.0, description="Percentage invoiced"
-
-    )
-
-    invoice_status: str = Field(default="", description="Invoice status")
-
-    so_parent_id: str = Field(default="", description="SO Parent ID")
-
-    is_imported: bool = Field(default=False, description="Whether item is imported")
-
-    sales_inbox_id: str = Field(default="", description="Sales Inbox ID")
+    total_amount: Optional[float] = Field(default=None, description="Total line amount if printed, else null")
 
 
 class CustomerAddress(BaseModel):
@@ -141,46 +123,93 @@ class CustomerAddress(BaseModel):
 
 class SalesOrderData(BaseModel):
 
-    sales_order_no: str = Field(default="", description="Sales Order Number / PO Number")
+    sales_order_no: str = Field(default="", description="Primary Order / PO / Document Number if printed, else empty string")
 
-    sales_order_date: str = Field(default="", description="Sales Order Date")
+    sales_order_date: str = Field(default="", description="Order / Document Date if printed, else empty string")
 
     customer_name: str = Field(
-    default="",
-    description="Customer name from the supplier/company header at the top of the PO. Do not use Wootz Work / Order To."
-)
+        default="",
+        description="External customer company name (never Wootzwork / Order To). Empty string if unclear.",
+    )
 
     customer_email: str = Field(
-    default="",
-    description="company email from the supplier/company header."
-)
+        default="",
+        description="Customer company email if printed, else empty string.",
+    )
 
     customer_phone: str = Field(
-    default="",
-    description="company phone from the supplier/company header."
-)
+        default="",
+        description="Customer company phone if printed, else empty string.",
+    )
 
     customer_address: CustomerAddress = Field(
         default_factory=CustomerAddress,
         description=(
-            "Postal address of the customer company, taken from the same "
-            "supplier/company header as customer_name (never Wootz Work's "
-            "address and never the Vendor / Ship-to block unless it is the "
-            "customer's own)."
+            "Postal address of the external customer company (never Wootzwork's "
+            "address and never a third-party Ship-to unless it is the customer's own)."
         ),
     )
 
-    reference_no: str = Field(default="", description="Reference / Quote / PO number")
+    reference_no: str = Field(default="", description="Reference / Quote / PO number if printed, else empty string")
 
-    reference_date: str = Field(default="", description="Reference date")
+    reference_date: str = Field(default="", description="Reference date if printed, else empty string")
 
-    project_name: str = Field(default="", description="Project Name")
+    project_name: str = Field(default="", description="Project Name only if explicitly printed, else empty string")
 
-    payment_type: str = Field(default="Other", description="Payment Type")
+    payment_type: Literal[
+        "Advance Against PO",
+        "Advance Against Bank Guarantee",
+        "DAP",
+        "Before dispatch",
+        "After Dispatch",
+        "After Installation",
+        "After Commissioning",
+        "Other",
+        "",
+    ] = Field(
+        default="",
+        description="Payment Type matching one of the allowed options if stated in PDF, else empty string.",
+    )
 
-    delivery_date: str = Field(default="", description="Expected delivery date")
+    delivery_method: Literal[
+        "Standard Shipping",
+        "Courier",
+        "Freight",
+        "N/A - Service Purchase",
+        "",
+    ] = Field(
+        default="",
+        description="Delivery method matching one of the allowed options if stated in PDF, else empty string.",
+    )
 
-    bu_group: str = Field(default="Component", description="Business Unit / Group")
+    delivery_date: str = Field(default="", description="Expected delivery date if printed, else empty string")
+
+    bu_group: str = Field(default="", description="Business Unit / Group only if explicitly stated, else empty string")
+
+    discount_applied_on: Literal["At Transaction Level", "At Line Item Level", ""] = Field(
+        default="",
+        description="Where discount is applied if discount exists in PDF, else empty string.",
+    )
+
+    taxable_value: Optional[float] = Field(default=None, description="Document subtotal / taxable value before tax if printed, else null")
+
+    discount_percent: Optional[float] = Field(default=None, description="Transaction-level discount % if printed, else null")
+
+    discount: Optional[float] = Field(default=None, description="Transaction-level discount amount if printed, else null")
+
+    total_amount_after_discount_without_tax: Optional[float] = Field(
+        default=None,
+        description="Total after transaction discount before tax if printed, else null",
+    )
+
+    total_amount_after_discount: Optional[float] = Field(
+        default=None,
+        description="Total after discount (with tax if printed) if stated, else null",
+    )
+
+    tax_total: Optional[float] = Field(default=None, description="Total tax/GST/VAT amount at document level if printed, else null")
+
+    grand_total: Optional[float] = Field(default=None, description="Grand Total / Total Order Value if printed, else null")
 
     notes_content: str = Field(
         default="",
@@ -189,51 +218,42 @@ class SalesOrderData(BaseModel):
             "that does not have a dedicated field in this model. Use Label: Value "
             "format, one item per line. Do not put payment/delivery/legal terms here "
             "when they belong in terms_conditions."
-        )
+        ),
     )
 
     terms_conditions: str = Field(
         default="",
         description=(
             "All commercial, payment, delivery and contractual terms explicitly "
-            "printed in the document, including payment schedule, advance %, "
-            "balance %, Incoterms, freight responsibility, delivery lead time, "
-            "validity, quantity/price variation clauses, warranty, penalties, "
-            "certificate requirements when stated as order conditions, and "
-            "other terms. Preserve the original meaning and values."
-        )
+            "printed in the document. Empty string if none printed."
+        ),
     )
 
     document_type: str = Field(
         default="",
         description=(
             "Identify the document type from its content: Purchase Order, "
-            "Sales Order, Quotation, RFQ, Proforma Invoice, or other. Do not "
-            "assume every attached document is a Purchase Order."
-        )
+            "Sales Order, Quotation, RFQ, Proforma Invoice, or other."
+        ),
     )
 
     unmapped_important_data: list[str] = Field(
         default_factory=list,
         description=(
             "Important information present in the PDF that has no dedicated "
-            "field in the current SalesOrderData or SOLineItem schema. Return "
-            "each as 'Label: Value'. Include line-specific details with the "
-            "line number or item name, for example 'Line 1 - Price Unit: per "
-            "1,000 pieces' or 'Line 1 - Drawing Number: ...'. Do not duplicate "
-            "information already captured in a dedicated field or terms_conditions."
-        )
+            "field in SalesOrderData or SOLineItem. Return each as 'Label: Value'."
+        ),
     )
 
-    gst_treatment: str = Field(default="", description="GST Treatment")
+    gst_treatment: str = Field(default="", description="GST Treatment only if stated or clearly applicable (e.g. 'Registered Business - Regular', 'Overseas'), else empty string")
 
-    gstin: str = Field(default="", description="Customer GSTIN")
+    gstin: str = Field(default="", description="Customer GSTIN if printed, else empty string")
 
-    shipping_gstin: str = Field(default="", description="Shipping GSTIN")
+    shipping_gstin: str = Field(default="", description="Shipping GSTIN if printed, else empty string")
 
-    place_of_supply: str = Field(default="", description="Place of Supply")
+    place_of_supply: str = Field(default="", description="Place of Supply (state name or code) if printed, else empty string")
 
-    currency: str = Field(default="", description="Currency name as printed or resolved from the explicit currency code; empty if unknown")
+    currency: str = Field(default="", description="Currency name as printed; empty string if not printed")
 
     currency_code: Literal[
         "AED", "AUD", "BND", "CAD", "CNY", "EUR",
@@ -241,32 +261,22 @@ class SalesOrderData(BaseModel):
     ] = Field(
         default="",
         description=(
-            "ISO currency code of the item prices/rates/totals in the PO. "
-            "Decide from currency symbols or codes next to unit price and total "
-            "(e.g. ₹/Rs=INR, €=EUR, £=GBP, US$=USD). If a bare '$' is used, "
-            "choose from the supplier country or any USD/AUD/CAD mention. "
-            "Empty string if unclear."
+            "ISO currency code of prices/totals in the PDF. Empty string if not printed or unclear."
         ),
     )
 
-    payment_terms: str = Field(default="", description="Payment Terms exactly as stated; empty if not present")
+    payment_terms: str = Field(default="", description="Payment Terms exactly as stated (e.g. 'Net 30'); empty string if not present")
 
     responsible_person: str = Field(
-
-        default="", description="Responsible Person / Sales Representative"
-
+        default="", description="Customer contact person / representative if printed, else empty string"
     )
 
-    sales_order: str = Field(default="", description="Additional SO details")
+    billing_address: str = Field(default="", description="Customer Billing Address if explicitly shown, else empty string")
 
-    billing_address: str = Field(default="", description="Billing Address")
-
-    shipping_address: str = Field(default="", description="Shipping Address")
+    shipping_address: str = Field(default="", description="Shipping / Delivery Address if explicitly shown, else empty string")
 
     so_lines: list[SOLineItem] = Field(
-
         default_factory=list, description="Sales Order line items"
-
     )
 
 
@@ -518,9 +528,10 @@ CORE EXTRACTION RULES
    Zahlungsbedingungen (payment terms), Versand- und Lieferbedingungen
    (shipping/delivery terms), and Gesamtnettowert (net total).
 3. Extract only values supported by the PDF. Never guess, fabricate, or
-   silently calculate a value that is not printed. Use empty strings for
-   missing text and zero for missing numeric values. Do not use defaults such
-   as INR, Net 30, or today's date when the PDF does not state them.
+   silently calculate a value that is not printed. Use empty strings ("") for
+   missing text fields and null (None) for missing numeric fields. Do not use
+   defaults such as INR, pcs, Other, Component, Net 30, or today's date when
+   the PDF does not state them.
 4. Preserve original identifiers, leading zeros, currency, units, dates,
    decimal precision and wording wherever possible. Normalize dates only when
    unambiguous. Distinguish document date, tax date, reference date and
@@ -642,7 +653,7 @@ For every product/service row:
 - item_name: short product/service name.
 - description: full item description, including dimensions, grade,
   specifications and product details.
-- hsn_sac: HSN/SAC only when explicitly present.
+- hsn_sac: HSN/SAC only when explicitly present and should be HSN/SAC 8 DIGIT other vise make empty .
 - delivery_date: line-specific delivery/ship date if present.
 - quantity: ordered quantity as a number. Preserve decimal quantities.
 - uom: actual unit (pcs, each, kg, lot, pieces, Stück etc.). Do not confuse
@@ -787,7 +798,7 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
 
     Important PDF values without a dedicated Creator field are preserved in
     notes_content as 'Label: Value' lines. Commercial/legal clauses are sent
-    separately through terms_conditions.
+    separately through terms_conditions. Missing values remain empty/None.
     """
     header_fields = (
         "sales_order_no",
@@ -799,10 +810,20 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
         "reference_date",
         "project_name",
         "payment_type",
+        "delivery_method",
         "delivery_date",
         "bu_group",
+        "discount_applied_on",
+        "taxable_value",
+        "discount_percent",
+        "discount",
+        "total_amount_after_discount_without_tax",
+        "total_amount_after_discount",
+        "tax_total",
+        "grand_total",
         "notes_content",
         "terms_conditions",
+        "document_type",
         "gst_treatment",
         "gstin",
         "shipping_gstin",
@@ -811,7 +832,6 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
         "currency_code",
         "payment_terms",
         "responsible_person",
-        "sales_order",
         "billing_address",
         "shipping_address",
     )
@@ -821,7 +841,6 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
         for name in header_fields
     }
 
-    # Preserve document type when there is no dedicated Sales Inbox field.
     note_lines = []
     if parsed_data.document_type:
         note_lines.append(f"Document Type: {parsed_data.document_type}")
@@ -830,21 +849,188 @@ def build_final_so_output(parsed_data: SalesOrderData) -> dict:
     if existing_notes:
         note_lines.append(existing_notes)
 
-    # Add all important non-schema values as labelled lines.
-    seen = set()
+    seen = {line.strip().casefold() for line in note_lines if line.strip()}
+
+    # SO_lines has no Terms_Conditions field; preserve line-specific terms in Notes.
+    for idx, line in enumerate(parsed_data.so_lines, start=1):
+        line_terms = (line.terms_conditions or "").strip()
+        if line_terms:
+            entry = f"Line {idx} - Terms: {line_terms}"
+            if entry.casefold() not in seen:
+                seen.add(entry.casefold())
+                note_lines.append(entry)
+
     for entry in parsed_data.unmapped_important_data or []:
         value = str(entry).strip()
         if value and value.casefold() not in seen:
             seen.add(value.casefold())
             note_lines.append(value)
 
-    output["notes_content"] = "\\n".join(note_lines).strip()
-
+    output["notes_content"] = "\n".join(note_lines).strip()
     output["customer_address"] = parsed_data.customer_address.model_dump()
     output["so_lines"] = [
         line.model_dump() for line in parsed_data.so_lines
     ]
     return output
+
+
+def _safe_fetch_report(report_name, max_pages=5, page_size=1000):
+    """Fetch a Creator lookup report without failing the whole job on error."""
+    try:
+        return fetch_creator_report(report_name, max_pages=max_pages, page_size=page_size)
+    except Exception as exc:
+        logger.warning("Optional lookup fetch failed for %s: %s", report_name, exc)
+        return []
+
+
+def _norm_lookup_text(value) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
+def resolve_tag_id(value, tag_records, operation, code_prefix=None):
+    """Resolve Tag_Master.ID by Operations + Display/Code (or 2-digit GST state code)."""
+    if not isinstance(tag_records, list):
+        return None
+
+    op_target = str(operation or "").strip().casefold()
+    raw_val = str(value or "").strip()
+    norm_val = _norm_lookup_text(raw_val)
+    code_target = str(code_prefix or "").strip().casefold()
+
+    if not norm_val and not code_target:
+        return None
+
+    filtered = [
+        rec for rec in tag_records
+        if isinstance(rec, dict)
+        and str(rec.get("Operations") or "").strip().casefold() == op_target
+        and str(rec.get("ID") or "").strip()
+    ]
+
+    if norm_val:
+        for rec in filtered:
+            disp = _norm_lookup_text(rec.get("Display"))
+            code = _norm_lookup_text(rec.get("Code"))
+            if norm_val == disp or norm_val == code:
+                return str(rec["ID"]).strip()
+        for rec in filtered:
+            disp = _norm_lookup_text(rec.get("Display"))
+            if disp and (norm_val in disp or disp in norm_val):
+                return str(rec["ID"]).strip()
+
+    if code_target:
+        for rec in filtered:
+            code = str(rec.get("Code") or "").strip().casefold()
+            if code == code_target:
+                return str(rec["ID"]).strip()
+
+    return None
+
+
+def resolve_project_id(project_name, project_records):
+    norm_name = _norm_lookup_text(project_name)
+    if not norm_name or not isinstance(project_records, list):
+        return None
+    for rec in project_records:
+        if not isinstance(rec, dict) or not rec.get("ID"):
+            continue
+        if _norm_lookup_text(rec.get("Project_Name")) == norm_name:
+            return str(rec["ID"]).strip()
+    return None
+
+
+def resolve_user_id(person_name, user_records):
+    norm_person = _norm_lookup_text(person_name)
+    if not norm_person or not isinstance(user_records, list):
+        return None
+    for rec in user_records:
+        if not isinstance(rec, dict) or not rec.get("ID"):
+            continue
+        if _norm_lookup_text(rec.get("Name")) == norm_person:
+            return str(rec["ID"]).strip()
+        email = str(rec.get("Email") or "").strip().casefold()
+        if email and email == str(person_name).strip().casefold():
+            return str(rec["ID"]).strip()
+    return None
+
+
+def _extract_gst_percent(tax_text):
+    """Extract total GST % from strings like '18%', 'GST 18%', or 'CGST 9% + SGST 9%'."""
+    raw = str(tax_text or "").strip()
+    if not raw:
+        return None
+    if "cgst" in raw.casefold() and "sgst" in raw.casefold():
+        nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", raw)]
+        if len(nums) >= 2:
+            return round(nums[0] + nums[1], 4)
+    match = re.search(r"\d+(?:\.\d+)?", raw)
+    return float(match.group(0)) if match else None
+
+
+def resolve_gst_tax_id(tax_text, tax_records, is_interstate=None):
+    """Resolve Tax_Master[Operation == 'GST' && Status == 'Active'].ID."""
+    raw = str(tax_text or "").strip()
+    if not raw or not isinstance(tax_records, list):
+        return None
+
+    active_gst = [
+        rec for rec in tax_records
+        if isinstance(rec, dict)
+        and str(rec.get("Operation") or "").strip().upper() == "GST"
+        and str(rec.get("Status") or "Active").strip().casefold() == "active"
+        and str(rec.get("ID") or "").strip()
+    ]
+    if not active_gst:
+        return None
+
+    norm_raw = _norm_lookup_text(raw)
+    for rec in active_gst:
+        if _norm_lookup_text(rec.get("Display")) == norm_raw:
+            return str(rec["ID"]).strip()
+
+    target_state_type = None
+    lower = raw.casefold()
+    if "igst" in lower or "inter" in lower:
+        target_state_type = "Inter"
+    elif "cgst" in lower or "sgst" in lower or "intra" in lower:
+        target_state_type = "Intra"
+    elif is_interstate is True:
+        target_state_type = "Inter"
+    elif is_interstate is False:
+        target_state_type = "Intra"
+
+    pct = _extract_gst_percent(raw)
+    if pct is None:
+        return None
+
+    candidates = []
+    for rec in active_gst:
+        try:
+            rec_pct = float(str(rec.get("Percent") or "").replace("%", "").strip())
+        except ValueError:
+            continue
+        if abs(rec_pct - pct) < 0.01:
+            candidates.append(rec)
+
+    if not candidates:
+        return None
+
+    if target_state_type:
+        for rec in candidates:
+            if str(rec.get("State_Type") or "").strip().casefold() == target_state_type.casefold():
+                return str(rec["ID"]).strip()
+    elif len(candidates) == 1:
+        return str(candidates[0]["ID"]).strip()
+
+    return None
+
+
+def _extract_lookup_record_id(value):
+    if isinstance(value, dict):
+        return str(value.get("ID") or value.get("id") or "").strip() or None
+    if value not in ("", None):
+        return str(value).strip()
+    return None
 
 
 def is_wootzwork_company(company_name: str) -> bool:
@@ -860,14 +1046,11 @@ def is_wootzwork_company(company_name: str) -> bool:
 
 
 def handler(job_request, context):
+    sales_inbox_id = None
     try:
         logger.info("========================================")
         logger.info("ALLIANCE PRODUCT AI PROCESSOR - START")
         logger.info("========================================")
-
-            # ============================================================
-            # JOB PARAMETERS
-            # ============================================================
 
         sales_inbox_id = job_request.get_job_param("sales_inbox_id")
         file_id = job_request.get_job_param("file_id")
@@ -893,169 +1076,33 @@ def handler(job_request, context):
         logger.info("========================================")
 
         file_store_folder_id = "64647000000032024"
-
-        logger.info(
-            "File Store Folder ID: %s",
-            file_store_folder_id
-        )
-
+        logger.info("File Store Folder ID: %s", file_store_folder_id)
         logger.info("File ID: %s", file_id)
 
         try:
             import zcatalyst_sdk
 
-            logger.info(
-                "Importing zcatalyst_sdk: SUCCESS"
-            )
-
-            logger.info(
-                "Initializing Catalyst Python SDK..."
-            )
-
             app = zcatalyst_sdk.initialize()
-
-            logger.info(
-                "Catalyst Python SDK initialized successfully"
-            )
-
-            logger.info(
-                "Getting File Store service..."
-            )
-
             filestore = app.filestore()
+            folder = filestore.folder(file_store_folder_id)
+            pdf_bytes = folder.download_file(file_id)
 
-            logger.info(
-                "File Store service obtained successfully"
-            )
+            if pdf_bytes is None:
+                raise RuntimeError(f"File Store returned None for file_id={file_id}")
 
-            logger.info(
-                "Getting File Store folder: %s",
-                file_store_folder_id
-            )
-
-            try:
-                folder = filestore.folder(
-                    file_store_folder_id
-                )
-
-                logger.info(
-                    "File Store folder reference obtained successfully"
-                )
-
-            except Exception as folder_error:
-                logger.error(
-                    "FILE STORE FOLDER ERROR: %s",
-                    repr(folder_error)
-                )
-
-                import traceback
-
-                logger.error(
-                    "FOLDER TRACEBACK:\n%s",
-                    traceback.format_exc()
-                )
-
-                print(
-                    "FILE STORE FOLDER ERROR:",
-                    repr(folder_error)
-                )
-
-                raise
-
-                # logger.info(
-                #     "Checking File Store file details..."
-                # )
-
-                # file_details = folder.get_details(
-                #     file_id
-                # )
-
-            logger.info(
-                "========================================"
-            )
-            logger.info(
-                "STARTING FILE DOWNLOAD"
-            )
-            logger.info(
-                "========================================"
-            )
-
-            try:
-                logger.info(
-                    "Calling folder.download_file(%s)...",
-                    file_id
-                )
-
-                pdf_bytes = folder.download_file(file_id)
-
-                logger.info(
-                    "folder.download_file() completed successfully"
-                )
-
-                logger.info(
-                    "Downloaded object type: %s",
-                    type(pdf_bytes).__name__
-                )
-
-                if pdf_bytes is None:
-                    raise RuntimeError(
-                        f"File Store returned None for file_id={file_id}"
-                    )
-
-                logger.info(
-                    "Downloaded PDF size: %s bytes",
-                    len(pdf_bytes)
-                )
-
-                if len(pdf_bytes) == 0:
-                    raise RuntimeError(
-                        f"File Store returned empty file for file_id={file_id}"
-                    )
-
-                logger.info(
-                    "PDF downloaded successfully"
-                )
-
-            except Exception as download_error:
-                import traceback
-
-                logger.error(
-                    "FILE STORE DOWNLOAD ERROR: %s",
-                    repr(download_error)
-                )
-
-                logger.error(
-                    "DOWNLOAD TRACEBACK:\n%s",
-                    traceback.format_exc()
-                )
-
-                print(
-                    "FILE STORE DOWNLOAD ERROR:",
-                    repr(download_error)
-                )
-
-                raise
+            logger.info("Downloaded PDF size: %s bytes", len(pdf_bytes))
+            if len(pdf_bytes) == 0:
+                raise RuntimeError(f"File Store returned empty file for file_id={file_id}")
 
         except Exception as e:
-            logger.exception(
-                "FILE STORE DOWNLOAD FAILED"
-            )
-
-            print(
-                "FILE STORE DOWNLOAD FAILED:",
-                repr(e)
-            )
-
+            logger.exception("FILE STORE DOWNLOAD FAILED")
             raise RuntimeError(
                 f"File Store download failed for file_id={file_id}: {e}"
             ) from e
 
-
-
-# INDENTATION CHECK BELLOW
-            # ============================================================
-            # VALIDATE PDF
-            # ============================================================
+        # ============================================================
+        # VALIDATE PDF
+        # ============================================================
 
         if len(pdf_bytes) > MAX_PDF_BYTES:
             raise ValueError("File size exceeds 10MB limit.")
@@ -1063,63 +1110,52 @@ def handler(job_request, context):
         if file_name and not file_name.lower().endswith(".pdf"):
             raise ValueError("Provided file is not a PDF.")
 
-        logger.info(
-            "Processing PDF: %s",
-            file_name or f"file_{file_id}.pdf"
-        )
+        logger.info("Processing PDF: %s", file_name or f"file_{file_id}.pdf")
 
-            # ============================================================
-            # PDF TEXT EXTRACTION
-            # ============================================================
+        # ============================================================
+        # PDF TEXT EXTRACTION
+        # ============================================================
 
         try:
             extracted_text = extract_text_from_pdf(pdf_bytes)
         except Exception as e:
             logger.exception("PDF extraction failed")
-            raise RuntimeError(
-                f"Unable to extract text from PDF: {e}"
-            ) from e
+            raise RuntimeError(f"Unable to extract text from PDF: {e}") from e
 
         if not extracted_text.strip():
             raise RuntimeError("PDF contains no readable text.")
 
         if len(extracted_text) > MAX_PDF_TEXT_CHARS:
-            logger.info(
-                "PDF text truncated to %d characters.",
-                MAX_PDF_TEXT_CHARS
-            )
+            logger.info("PDF text truncated to %d characters.", MAX_PDF_TEXT_CHARS)
             extracted_text = extracted_text[:MAX_PDF_TEXT_CHARS]
 
-        logger.info(
-            "PDF text extracted successfully. Characters: %d",
-            len(extracted_text)
-        )
+        logger.info("PDF text extracted successfully. Characters: %d", len(extracted_text))
 
-            # ============================================================
-            # ITEM MASTER
-            # ============================================================
+        # ============================================================
+        # ITEM MASTER & LOOKUP MASTER DATA
+        # ============================================================
 
         try:
             item_master = load_item_master()
-
             if not isinstance(item_master, list):
-                raise RuntimeError(
-                    "Item Master fetch returned an invalid record list."
-                )
+                raise RuntimeError("Item Master fetch returned an invalid record list.")
         except Exception as e:
             logger.exception("Item Master loading failed")
-            raise RuntimeError(
-                f"Item Master fetch failed: {type(e).__name__}: {e}"
-            ) from e
+            raise RuntimeError(f"Item Master fetch failed: {type(e).__name__}: {e}") from e
 
-        logger.info(
-            "Item Master loaded successfully. Count: %d",
-            len(item_master)
-        )
+        logger.info("Item Master loaded successfully. Count: %d", len(item_master))
 
-            # ============================================================
-            # ITEM MASTER CONTEXT
-            # ============================================================
+        uom_records = _safe_fetch_report("Unit_of_Measurement_Report")
+        currency_records = _safe_fetch_report("All_Currency")
+        tag_records = _safe_fetch_report("All_Tag_Masters")
+        tax_records = _safe_fetch_report("All_Tax_Masters")
+        settings_records = _safe_fetch_report("All_Settings", max_pages=1, page_size=10)
+        project_records = _safe_fetch_report("All_Project_Masters")
+        user_records = _safe_fetch_report("All_User_Masters")
+
+        # ============================================================
+        # ITEM MASTER CONTEXT & OPENAI EXTRACTION
+        # ============================================================
 
         try:
             item_master_context = build_item_master_context(
@@ -1130,13 +1166,7 @@ def handler(job_request, context):
             )
         except Exception as e:
             logger.exception("Item Master context generation failed")
-            raise RuntimeError(
-                f"Failed to prepare Item Master data: {e}"
-            ) from e
-
-            # ============================================================
-            # OPENAI SALES ORDER EXTRACTION
-            # ============================================================
+            raise RuntimeError(f"Failed to prepare Item Master data: {e}") from e
 
         try:
             parsed_data = extract_sales_order(
@@ -1145,94 +1175,139 @@ def handler(job_request, context):
             )
         except Exception as e:
             logger.exception("OpenAI extraction failed")
-            raise RuntimeError(
-                f"OpenAI processing failed: {type(e).__name__}: {e}"
-            ) from e
+            raise RuntimeError(f"OpenAI processing failed: {type(e).__name__}: {e}") from e
 
         logger.info("OpenAI Sales Order extraction completed.")
 
-            # ============================================================
-            # ITEM MASTER RECONCILIATION
-            # ============================================================
+        # ============================================================
+        # ITEM MASTER RECONCILIATION (Creator workflows enabled)
+        # ============================================================
 
         try:
             reconciliation_result = reconcile_so_items_with_item_master(
                 so_lines=parsed_data.so_lines,
                 item_master_records=item_master,
+                uom_records=uom_records,
             )
         except Exception as e:
             logger.exception("Item Master reconciliation failed")
-            raise RuntimeError(
-                f"Item Master reconciliation failed: {e}"
-            ) from e
+            raise RuntimeError(f"Item Master reconciliation failed: {e}") from e
 
         if not isinstance(reconciliation_result, dict):
-            raise RuntimeError(
-                "Item Master reconciliation returned an invalid response."
-            )
+            raise RuntimeError("Item Master reconciliation returned an invalid response.")
 
         reconciliation = reconciliation_result.get("reconciliation", [])
-
         if not isinstance(reconciliation, list):
-            raise RuntimeError(
-                "Item Master reconciliation returned invalid results."
-            )
+            raise RuntimeError("Item Master reconciliation returned invalid results.")
 
-        logger.info(
-            "Item Master reconciliation completed. Rows: %d",
-            len(reconciliation)
-        )
+        logger.info("Item Master reconciliation completed. Rows: %d", len(reconciliation))
 
-            # ============================================================
-            # FINAL SALES ORDER DATA
-            # ============================================================
-
-        logger.info(
-            "Sales Inbox ID received from Job params: %s",
-            sales_inbox_id
-        )
+        # ============================================================
+        # BUILD & RESOLVE CREATOR LOOKUP IDs (omit when missing)
+        # ============================================================
 
         final_so_data = build_final_so_output(parsed_data)
+        parent_sales_inbox_id = str(sales_inbox_id).strip()
+
+        # Currency (only if actually extracted/detected in PDF)
         currency_code, currency_id = resolve_currency_id(
-            parsed_data.currency_code, extracted_text
+            parsed_data.currency_code or parsed_data.currency,
+            extracted_text,
+            creator_currencies=currency_records,
         )
         final_so_data["currency_code"] = currency_code
         final_so_data["currency_id"] = currency_id
-        logger.info(
-            "Sales Order currency: %s -> %s", currency_code, currency_id
+
+        # Tag Master lookups (Place of Supply, GST Treatment, BU Group)
+        gstin_val = (final_so_data.get("gstin") or "").strip().upper()
+        gst_state_prefix = gstin_val[:2] if len(gstin_val) == 15 and gstin_val[:2].isdigit() else None
+
+        place_of_supply_id = resolve_tag_id(
+            final_so_data.get("place_of_supply"),
+            tag_records,
+            operation="Place of Supply",
+            code_prefix=gst_state_prefix,
         )
+        if place_of_supply_id:
+            final_so_data["place_of_supply_id"] = place_of_supply_id
 
-        # ============================================================
-        # PAYMENT TERMS: MAP SUPPORTED VALUES TO THE DROPDOWN
-        # ============================================================
+        gst_treatment_id = resolve_tag_id(
+            final_so_data.get("gst_treatment"),
+            tag_records,
+            operation="GST Treatment",
+        )
+        if gst_treatment_id:
+            final_so_data["gst_treatment_id"] = gst_treatment_id
 
+        bu_group_id = resolve_tag_id(
+            final_so_data.get("bu_group"),
+            tag_records,
+            operation="BU Group",
+        )
+        if bu_group_id:
+            final_so_data["bu_group_id"] = bu_group_id
+
+        # Project & Responsible Person lookups
+        project_id = resolve_project_id(final_so_data.get("project_name"), project_records)
+        if project_id:
+            final_so_data["project_id"] = project_id
+
+        responsible_person_id = resolve_user_id(
+            final_so_data.get("responsible_person"), user_records
+        )
+        if responsible_person_id:
+            final_so_data["responsible_person_id"] = responsible_person_id
+
+        # Determine Intra vs Inter state for Tax_Master resolution
+        org_branch_id = None
+        if settings_records and isinstance(settings_records[0], dict):
+            org_branch_id = _extract_lookup_record_id(settings_records[0].get("Branch"))
+
+        is_interstate = None
+        if place_of_supply_id and org_branch_id:
+            is_interstate = str(place_of_supply_id) != str(org_branch_id)
+
+        recon_by_line = {
+            r.get("line_number"): r
+            for r in reconciliation
+            if isinstance(r, dict) and r.get("line_number") is not None
+        }
+
+        for idx, line in enumerate(final_so_data.get("so_lines", []), start=1):
+            line["sales_inbox_id"] = parent_sales_inbox_id
+
+            uom_id = recon_by_line.get(idx, {}).get("uom_id")
+            if uom_id:
+                line["uom_id"] = uom_id
+
+            tax_id = resolve_gst_tax_id(
+                line.get("tax"),
+                tax_records,
+                is_interstate=is_interstate,
+            )
+            if tax_id:
+                line["tax_id"] = tax_id
+
+        # Payment Terms normalization (preserve non-dropdown terms in Notes)
         payment_mapping = map_payment_terms(
             parsed_data.payment_terms,
-            final_so_data.get("notes_content", "")
+            final_so_data.get("notes_content", ""),
         )
         mapped_payment_terms = payment_mapping.get("Payment_Terms")
         final_so_data["payment_terms"] = mapped_payment_terms or ""
         final_so_data["notes_content"] = payment_mapping.get(
             "Notes",
-            final_so_data.get("notes_content", "")
+            final_so_data.get("notes_content", ""),
         )
 
-        if parsed_data.payment_terms and not mapped_payment_terms:
-            logger.info(
-                "Payment term '%s' is not a supported dropdown choice; "
-                "preserved in Sales Inbox Notes.",
-                parsed_data.payment_terms
-            )
-
         # ============================================================
-        # CUSTOMER: FIND OR CREATE
+        # CUSTOMER: FIND OR CREATE (Creator workflows enabled)
         # ============================================================
 
         customer_name = (final_so_data.get("customer_name") or "").strip()
         customer_email = (final_so_data.get("customer_email") or "").strip()
         customer_phone = (final_so_data.get("customer_phone") or "").strip()
 
-        # Absolute protection: Wootzwork is our own company, never a customer.
         if is_wootzwork_company(customer_name):
             logger.warning(
                 "AI selected Wootzwork as customer. Blocking customer creation. "
@@ -1246,41 +1321,35 @@ def handler(job_request, context):
                 customer_id = get_or_create_customer(
                     customer_name,
                     customer_email,
-                    customer_phone
+                    customer_phone,
+                    customer_data=final_so_data,
                 )
-
                 if customer_id:
                     final_so_data["customer_id"] = customer_id
                     logger.info(
-                        "Customer found/created successfully. "
-                        "Name=%s, ID=%s",
+                        "Customer found/created successfully. Name=%s, ID=%s",
                         customer_name,
-                        customer_id
+                        customer_id,
                     )
                 else:
-                            logger.warning(
-                        "Customer ID not returned for customer: %s",
-                        customer_name
-                    )
+                    logger.warning("Customer ID not returned for customer: %s", customer_name)
             except Exception:
-                    logger.exception(
-                    "Customer find/create failed for '%s'",
-                    customer_name
-                )
+                logger.exception("Customer find/create failed for '%s'", customer_name)
         else:
             logger.warning(
-                "No reliable external customer company name was extracted. "
-                "Skipping customer creation to avoid an incorrect/duplicate record."
+                "Customer Name is mandatory. No reliable external customer name "
+                "was extracted; skipping customer creation. Email/phone alone "
+                "will not create a Customer record."
             )
 
-            # ============================================================
-            # UPDATE SALES INBOX
-            # ============================================================
+        # ============================================================
+        # UPDATE SALES INBOX (Creator workflows enabled)
+        # ============================================================
 
         logger.info("Updating Sales Inbox ID: %s", sales_inbox_id)
 
         sales_inbox_result = process_sales_inbox_so(
-            sales_inbox_id=str(sales_inbox_id).strip(),
+            sales_inbox_id=parent_sales_inbox_id,
             so_data=final_so_data,
             item_master_records=item_master,
             reconciliation_result=reconciliation_result,
@@ -1288,34 +1357,23 @@ def handler(job_request, context):
 
         if sales_inbox_result is None:
             raise RuntimeError(
-                "process_sales_inbox_so() returned None. "
-                "Check update_sales_inbox() return flow."
+                "process_sales_inbox_so() returned None. Check update_sales_inbox() return flow."
             )
 
         logger.info(
             "SALES INBOX UPDATE RESULT: %s",
-            json.dumps(
-                sales_inbox_result,
-                ensure_ascii=True,
-                default=str
-            )
+            json.dumps(sales_inbox_result, ensure_ascii=True, default=str),
         )
 
-        created_count = sum(
-            1 for row in reconciliation if row.get("status") == "CREATED"
-        )
-        existing_count = sum(
-            1 for row in reconciliation if row.get("status") == "EXISTS"
-        )
-        skipped_count = sum(
-            1 for row in reconciliation if row.get("status") == "SKIPPED"
-        )
+        created_count = sum(1 for row in reconciliation if row.get("status") == "CREATED")
+        existing_count = sum(1 for row in reconciliation if row.get("status") == "EXISTS")
+        skipped_count = sum(1 for row in reconciliation if row.get("status") == "SKIPPED")
 
         response_data = {
             "success": True,
             "pdf_file": file_name,
             "file_id": str(file_id),
-            "sales_inbox_id": str(sales_inbox_id),
+            "sales_inbox_id": parent_sales_inbox_id,
             "item_master_count": len(item_master),
             "item_master_reconciliation": {
                 "total_so_lines": len(parsed_data.so_lines),
@@ -1331,14 +1389,7 @@ def handler(job_request, context):
         logger.info("========================================")
         logger.info("ALLIANCE PRODUCT AI PROCESSOR - SUCCESS")
         logger.info("========================================")
-        logger.info(
-            "Final result: %s",
-            json.dumps(
-                response_data,
-                ensure_ascii=True,
-                default=str
-            )
-        )
+        logger.info("Final result: %s", json.dumps(response_data, ensure_ascii=True, default=str))
 
         context.close_with_success()
 
@@ -1348,4 +1399,7 @@ def handler(job_request, context):
         logger.exception("Error: %s", e)
         logger.exception("========================================")
 
+        # Do not call mark_sales_inbox_failed here: that function is not
+        # implemented in sales_inbox_updater.py. Preserve the original error
+        # and let Catalyst mark this job as failed.
         context.close_with_failure()

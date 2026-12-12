@@ -14,7 +14,7 @@
             "CUSTOMER_REPORT": "All_Contacts",
             "CUSTOMER_CURRENCY_FIELD": "Currency",
             "CREATOR_SALES_INBOX_REPORT": "Sales_Inbox1_Report",
-            "ZOHO_ACCOUNTS_URL": "https://accounts.zoho.in"}
+            "ZOHO_ACCOUNTS_URL": "https://accounts.zoho.in" }
     },
     "execution": {
         "main": "main.py"

@@ -554,6 +554,15 @@ def update_sales_inbox(
 ):
     if not sales_inbox_id:
         raise ValueError("sales_inbox_id is required.")
+
+    # Use one canonical parent ID for both the API URL and every subform row.
+    # Never use a Sales_Inbox_ID value extracted from the PDF.
+    parent_sales_inbox_id = str(sales_inbox_id).strip()
+    if not parent_sales_inbox_id.isdigit():
+        raise ValueError(
+            f"Invalid Sales Inbox parent ID: {parent_sales_inbox_id!r}"
+        )
+
     if not isinstance(so_data, dict):
         raise ValueError("so_data must be a dictionary.")
     if not CREATOR_OWNER:
@@ -572,7 +581,7 @@ def update_sales_inbox(
     url = (
         f"{api_base}/creator/v2.1/data/"
         f"{CREATOR_OWNER}/{CREATOR_APP}/report/"
-        f"{CREATOR_SALES_INBOX_REPORT}/{sales_inbox_id}"
+        f"{CREATOR_SALES_INBOX_REPORT}/{parent_sales_inbox_id}"
     )
 
     headers = {
@@ -587,11 +596,31 @@ def update_sales_inbox(
     sales_order_lines = build_sales_order_lines(
         so_data=so_data,
         reconciliation_result=reconciliation_result or {},
-        sales_inbox_id=sales_inbox_id,
+        sales_inbox_id=parent_sales_inbox_id,
+    )
+
+    # Final enforcement: every line must reference the exact parent record
+    # being updated. This overwrites any incorrect/stale value from an earlier
+    # mapping step and prevents a PDF-provided ID from reaching Creator.
+    for row_number, line_row in enumerate(sales_order_lines, start=1):
+        line_row[LINE_SALES_INBOX_ID] = int(parent_sales_inbox_id)
+        logger.info(
+            "Sales_Order_Lines row %s parent ID forced to %s",
+            row_number,
+            parent_sales_inbox_id,
+        )
+
+    logger.info(
+        "Sales Inbox parent ID: %s | Subform parent IDs: %s",
+        parent_sales_inbox_id,
+        [line.get(LINE_SALES_INBOX_ID) for line in sales_order_lines],
     )
 
     # Do not overwrite an existing subform with an empty list if extraction
     record["From_PDF"] = True
+    record["Is_Restrict_Validation"] = True
+
+    
 
     # returned no line rows.
     if sales_order_lines:
@@ -601,13 +630,14 @@ def update_sales_inbox(
     if not record:
         raise ValueError("No mapped Sales Inbox fields were found; refusing to send an empty update.")
 
-    payload = {
-        "data": record,
-        "skip_workflow": ["all"],
-        
-    }
+    # Do not pass skip_workflow: Sales Inbox workflows must run in Creator.
+    payload = {"data": record}
 
-    logger.info("Updating Sales Inbox %s with fields: %s", sales_inbox_id, list(record.keys()))
+    logger.info(
+        "Updating Sales Inbox %s with fields: %s",
+        parent_sales_inbox_id,
+        list(record.keys()),
+    )
 
     try:
         response = requests.patch(url, headers=headers, json=payload, timeout=60)
@@ -633,7 +663,7 @@ def update_sales_inbox(
 
     return {
         "success": True,
-        "sales_inbox_id": str(sales_inbox_id),
+        "sales_inbox_id": parent_sales_inbox_id,
         "sales_order_lines_count": len(sales_order_lines),
         "updated_fields": list(record.keys()),
         "creator_response": body,
